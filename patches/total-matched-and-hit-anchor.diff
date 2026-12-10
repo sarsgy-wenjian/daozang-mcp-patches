@@ -1,0 +1,222 @@
+--- index.ts	2026-12-10 21:01:07.493221500 +0800
++++ index.patched.ts	2026-12-10 21:47:36.225842400 +0800
+@@ -27,7 +27,13 @@
+ }
+ 
+ export function buildMatch(q: string): string {
+-  const terms = q.trim().split(/\s+/).filter(Boolean).map((t) => `"${zhSplit(t)}"`);
++  const terms = q
++    .trim()
++    .split(/\s+/)
++    .filter(Boolean)
++    .map((t) => zhSplit(t).replace(/"/g, '""')) // FTS5 字符串内双引号需双写，否则 SQLITE_ERROR: unterminated string
++    .filter((t) => /[0-9A-Za-z\u3400-\u9fff]/.test(t)) // 丢弃纯标点词，避免空 phrase
++    .map((t) => `"${t}"`);
+   return terms.join(" AND ");
+ }
+ 
+@@ -228,15 +234,24 @@
+     return { inserted };
+   }
+ 
+-  async search(m: string, limit = 10) {
++  async search(m: string, limit = 10, sourceFilter?: string) {
+     this.ensure();
+-    const rows = this.ctx.storage.sql
+-      .exec(
+-        `SELECT source, title, raw, chunk_index, bm25(chunks) AS score FROM chunks WHERE chunks MATCH ? ORDER BY score LIMIT ?`,
+-        m, limit
+-      )
+-      .toArray();
+-    return { count: rows.length, rows };
++    const sql = this.ctx.storage.sql;
++    // total：本分片内真实命中数（COUNT，不受 limit 截断）；sourceFilter 下推到 SQL
++    const totalRows = sourceFilter
++      ? sql.exec(`SELECT count(*) AS n FROM chunks WHERE chunks MATCH ? AND source LIKE ?`, m, `%${sourceFilter}%`).toArray()
++      : sql.exec(`SELECT count(*) AS n FROM chunks WHERE chunks MATCH ?`, m).toArray();
++    const total = Number((totalRows[0] as any)?.n ?? 0);
++    const rows = sourceFilter
++      ? sql.exec(
++          `SELECT source, title, raw, chunk_index, bm25(chunks) AS score FROM chunks WHERE chunks MATCH ? AND source LIKE ? ORDER BY score LIMIT ?`,
++          m, `%${sourceFilter}%`, limit
++        ).toArray()
++      : sql.exec(
++          `SELECT source, title, raw, chunk_index, bm25(chunks) AS score FROM chunks WHERE chunks MATCH ? ORDER BY score LIMIT ?`,
++          m, limit
++        ).toArray();
++    return { count: rows.length, total, rows };
+   }
+ 
+   /** Exact chunk text for a (source, chunk_index) pair. */
+@@ -250,7 +265,7 @@
+   }
+ 
+   /** Rebuild the original-markdown window for a chunk (runs in DO: 30s CPU budget). */
+-  async getOriginal(source: string, chunkIndex: number, raw: string, context: number) {
++  async getOriginal(source: string, chunkIndex: number, raw: string, context: number, query?: string) {
+     const row = await this.getChunk(source, chunkIndex);
+     if (!row) return { located: false, text: `（未找到 ${source} 的块 ${chunkIndex}）` };
+     const chunkText = String(row.raw ?? "");
+@@ -260,19 +275,40 @@
+       return { located: false, text: "（清洗重放与建库不一致，未能定位）", source, chunk_index: chunkIndex };
+     }
+     const e = s + chunkText.length;
+-    const rs = org[s];
+-    const re = org[e - 1] + 1;
+-    const [ws, we] = extractWindow(raw, rs, re, context);
++    // 块边界（原实现只到这里，导致 ⟦…⟧ 标的是整块而非命中词）
++    const bRs = org[s];
++    const bRe = org[e - 1] + 1;
++    // 命中定位：给了 query 才可能在块内精确标出；否则 ⟦…⟧ 只能是块边界
++    let hRs = bRs;
++    let hRe = bRe;
++    let hitFound = false;
++    const term = (query ?? "").trim().split(/\s+/)[0] ?? "";
++    if (term) {
++      const at = raw.indexOf(term, bRs);
++      if (at >= 0 && at + term.length <= bRe) {
++        hRs = at;
++        hRe = at + term.length;
++        hitFound = true;
++      }
++    }
++    const [ws, we] = extractWindow(raw, hRs, hRe, context);
+     return {
+       located: true,
+       source,
+       chunk_index: chunkIndex,
+       title: String(row.title ?? ""),
+-      line_start: lineNo(raw, rs),
+-      line_end: lineNo(raw, re),
++      // 块级定位（沿用旧字段，保持兼容）
++      line_start: lineNo(raw, bRs),
++      line_end: lineNo(raw, bRe),
+       window_line_start: lineNo(raw, ws),
+       window_line_end: lineNo(raw, we),
+-      text: renderWindow(raw, ws, we, rs, re),
++      // 命中级定位（新增）：只有传入 query 且命中时才与块级不同
++      hit_found: hitFound,
++      hit_term: hitFound ? term : "",
++      hit_line_start: lineNo(raw, hRs),
++      hit_line_end: lineNo(raw, hRe),
++      mark_scope: hitFound ? "hit" : "chunk",
++      text: renderWindow(raw, ws, we, hRs, hRe),
+     };
+   }
+ 
+@@ -355,9 +391,9 @@
+ * 同一经文可能有异名、异体字（如「无／無」「炁／气」），检索时两种写法都试；
+ * 若某词零命中，先换更短的核心词，或去掉 \`source_filter\` 再试。`;
+ 
+-const INSTRUCTIONS = `道藏考据（DaoZang Reasoner，Cloudflare 版）—— 在《中华道藏》全文中做可溯源的检索与原文取证。
++const INSTRUCTIONS = `道藏考据（DaoZang Reasoner，Cloudflare 版）—— 在《中华道藏》《正统道藏》全文中做可溯源的检索与原文取证。
+ 
+-语料：3,152 篇经文、285,117 个文本块。检索引擎：Cloudflare Durable Object 上的 SQLite FTS5（中文分字 + BM25 排序）。
++语料：3,152 篇经文、285,117 个文本块（中华道藏 1,432 篇 + 正统道藏 1,720 篇，两套底本并存，可互校异文）。检索引擎：Cloudflare Durable Object 上的 SQLite FTS5（中文分字 + BM25 排序）。
+ 
+ 推荐工作流：
+ 1. daozang_protocol  先读方法论；
+@@ -419,14 +455,14 @@
+   {
+     name: "search_daozang",
+     title: "检索道藏",
+-    description: "在 285,117 个文本块中做全文检索（FTS5 + BM25），返回相关度、源文件名与块序号。",
++    description: "在 285,117 个文本块中做全文检索（FTS5 + BM25），返回相关度、源文件名与块序号。返回体含 total_matched（真实命中总数，不受 top_k 截断）与 truncated（是否还有未返回结果），可用于判断「仅见于此」这类结论是否成立。",
+     inputSchema: {
+       type: "object",
+       properties: {
+         query: { type: "string", description: "检索词，建议用专名或原句短语，如「周天火候」「天地悉皆归」", minLength: 1 },
+         top_k: { type: "integer", description: "返回条数", minimum: 1, maximum: 50, default: 5 },
+         source_filter: { type: "string", description: "按源文件名关键词限定范围（如「清静经」）" },
+-        context: { type: "integer", description: "附带原文窗口时每侧扩展字符数", minimum: 0, maximum: 2000, default: 300 },
++        context: { type: "integer", description: "返回文本窗口每侧扩展字符数，围绕命中位置截取并用 ⟦…⟧ 标注；设 0 时最多返回前 100 字", minimum: 0, maximum: 2000, default: 300 },
+       },
+       required: ["query"],
+       additionalProperties: false,
+@@ -436,12 +472,13 @@
+   {
+     name: "get_original",
+     title: "取带行号原文",
+-    description: "把指定块还原成保留原文格式、带行号的窗口，并用 ⟦…⟧ 标出精确命中范围。引用经文前必用。",
++    description: "把指定块还原成保留原文格式、带行号的窗口。传入 query 时，用 ⟦…⟧ 精确标出该词在块内的位置，并返回 hit_line_start/hit_line_end（命中所行）；不传 query 时 ⟦…⟧ 标的是块边界而非命中范围（mark_scope=chunk），不可当作精确命中。line_start/line_end 恒为块级定位。",
+     inputSchema: {
+       type: "object",
+       properties: {
+         source: { type: "string", description: "Markdown 源文件名（取自检索结果的 source 字段，须完整）", minLength: 1 },
+         chunk_index: { type: "integer", description: "块序号（取自检索结果的 chunk_index）", minimum: 0 },
++        query: { type: "string", description: "要精确标出的命中词，通常直接复用 search_daozang 的 query；不传则 ⟦…⟧ 退化为块边界" },
+         context: { type: "integer", description: "窗口每侧扩展字符数", minimum: 0, maximum: 2000, default: 300 },
+       },
+       required: ["source", "chunk_index"],
+@@ -472,19 +509,48 @@
+ 
+ async function mcpSearch(env: Env, query: string, topK: number, sourceFilter?: string, context = 300) {
+   const m = buildMatch(query);
++  // 查询串若清洗后无可检索字符，直接返回空集，避免 FTS5 语法错误
++  if (!m) {
++    return { query, terms: [], engine: "fts5-bm25", count: 0, total_matched: 0,
++             truncated: false, hits: [], note: "查询串不含可检索字符（已被清洗）" };
++  }
+   const per = Math.min(Math.max(topK, 10), 50);
+-  const res = await Promise.all(Array.from({ length: SHARDS }, (_, i) => stub(env, i).search(m, per)));
+-  let all = res.flatMap((r) => r.rows as Hit[]);
+-  if (sourceFilter) all = all.filter((h) => h.source.includes(sourceFilter));
++  // sourceFilter 下推到各分片的 SQL，避免「先 LIMIT 再过滤」丢失召回
++  const res = await Promise.all(Array.from({ length: SHARDS }, (_, i) => stub(env, i).search(m, per, sourceFilter)));
++  // total_matched：各分片真实命中数之和，不受 top_k / per 截断
++  const totalMatched = res.reduce((s: number, r: any) => s + Number(r.total ?? r.rows?.length ?? 0), 0);  let all = res.flatMap((r) => r.rows as Hit[]);
++  if (sourceFilter) all = all.filter((h) => h.source.includes(sourceFilter)); // 双保险
+   all.sort((a, b) => (a.score ?? 0) - (b.score ?? 0));
+-  const hits = all.slice(0, topK).map((h) => ({
+-    score: +Number(h.score ?? 0).toFixed(4),
+-    source: h.source,
+-    title: h.title,
+-    chunk_index: Number(h.chunk_index ?? 0),
+-    text: h.raw ?? h.text ?? "",
+-  }));
+-  return { query, terms: query.trim().split(/\s+/).filter(Boolean), engine: "fts5-bm25", count: hits.length, hits };
++  const hits = all.slice(0, topK).map((h) => {
++    const raw = h.raw ?? h.text ?? "";
++    // context 生效：围绕命中位置取窗口并标 ⟦…⟧；找不到位置时退化为前缀窗口
++    let text = raw;
++    const plain = query.trim().split(/\s+/)[0] ?? "";
++    const at = plain ? raw.indexOf(plain) : -1;
++    if (at >= 0) {
++      const [ws, we] = extractWindow(raw, at, at + plain.length, context);
++      text = renderWindow(raw, ws, we, at, at + plain.length);
++    } else if (raw.length > context * 2 + 100) {
++      text = raw.slice(0, context * 2 + 100) + "…";
++    }
++    return {
++      score: +Number(h.score ?? 0).toFixed(4),
++      source: h.source,
++      title: h.title,
++      chunk_index: Number(h.chunk_index ?? 0),
++      text,
++    };
++  });
++  return {
++    query,
++    terms: query.trim().split(/\s+/).filter(Boolean),
++    engine: "fts5-bm25",
++    total_matched: totalMatched,
++    returned: hits.length,
++    truncated: totalMatched > hits.length,
++    count: hits.length,
++    hits,
++  };
+ }
+ 
+ async function loadSources(env: Env): Promise<{ source: string; chunks: number }[]> {
+@@ -606,9 +672,10 @@
+     const source = String(args.source ?? "");
+     const ci = Number(args.chunk_index ?? 0);
+     const context = Number(args.context ?? 300);
++    const query = args.query ? String(args.query) : undefined;
+     const raw = await fetchMarkdown(env, source);
+     if (raw === null) return { located: false, source, chunk_index: ci, text: `（源文件不存在或不可读：${source}）` };
+-    return await stub(env, shardFor(source)).getOriginal(source, ci, raw, context);
++    return await stub(env, shardFor(source)).getOriginal(source, ci, raw, context, query);
+   }
+ 
+   if (name === "read_source") {
